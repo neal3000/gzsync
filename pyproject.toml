@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gzsync"
+dynamic = ["version"]
+description = "One-way, duplicate-aware migration between Immich photo servers, including Gadzoinks AI metadata"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["requests>=2.28", "requests-toolbelt>=1.0"]
+keywords = ["immich", "migration", "photos", "self-hosted", "comfyui"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: System :: Archiving :: Mirroring",
+]
+
+[project.urls]
+Homepage = "https://github.com/neal3000/gzsync"
+"Gadzoinks sidecar" = "https://github.com/neal3000/immich_gadzoinks"
+
+[project.scripts]
+gzsync = "gzsync:main"
+
+[tool.setuptools]
+py-modules = ["gzsync"]
+
+[tool.setuptools.dynamic]
+version = {attr = "gzsync.__version__"}
