@@ -18,7 +18,7 @@ Not affiliated with the Immich project.
 - Original files, checksum-verified, with capture and modified dates,
   filename, favorite and archive state
 - Live photos (the hidden motion video is copied and re-linked)
-- Description and star rating
+- Description, star rating and capture date
 - Tags, by full path
 - Albums you own (matched by name on the destination, created if missing)
 - With the Gadzoinks sidecar on both ends: prompts and generation settings,
@@ -38,6 +38,14 @@ is only filled in where the destination has none.
 Gadzoinks data follows the destination sidecar's import rules: metadata
 written by the ComfyUI node is never replaced by metadata parsed from the
 file, and a destination's own tagger results are kept.
+
+## Capture dates
+
+After copying, gzsync compares each copy's capture date with the source. If
+they differ by more than a time-zone difference could explain, it sets the
+source's date on the copy through the API. Immich then treats that date as
+user-set, so its own metadata extraction will not replace it. Re-running
+gzsync also repairs copies made earlier.
 
 ## Install
 
@@ -84,7 +92,8 @@ is safe to repeat; it picks up where it stopped.
 | `--jobs N` | Parallel file transfers (default 4) |
 | `--album NAME` | Only assets in this source album (repeatable) |
 | `--taken-after YYYY-MM-DD` | Only assets taken on or after this date |
-| `--no-tags`, `--no-albums`, `--no-meta`, `--no-gz` | Skip that part |
+| `--no-tags`, `--no-albums`, `--no-gz` | Skip that part |
+| `--no-meta` | Skip description, rating, favorite and capture date |
 | `--tmp DIR` | Folder for files in flight (default: system temp) |
 | `--dry-run` | Report what would happen, write nothing |
 | `-v` | Verbose logging |
@@ -95,7 +104,7 @@ needs only enough temp space for the largest few files, not the library.
 ### API key permissions
 
 If you prefer a restricted key, it needs: `asset.read`, `asset.download`,
-`asset.upload`, `asset.update`, `album.read`, `album.create`,
+`asset.upload`, `asset.update`, `asset.share`, `album.read`, `album.create`,
 `albumAsset.create`, `tag.read`, `tag.create`, `tag.asset`, `user.read`.
 
 ### With the Gadzoinks sidecar

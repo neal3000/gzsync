@@ -33,7 +33,7 @@ Setup:
 
 API keys can be flags or environment variables GZSYNC_SRC_KEY and
 GZSYNC_DST_KEY. The key needs (at least): asset.read, asset.download,
-asset.upload, asset.update, album.read, album.create, albumAsset.create,
+asset.upload, asset.update, asset.share, album.read, album.create, albumAsset.create,
 tag.read, tag.create, tag.asset, user.read. "All permissions" is simplest.
 
 The Gadzoinks endpoints live under /gz on whatever URL routes them (with the
@@ -57,6 +57,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -69,7 +70,7 @@ try:
 except ImportError:
     MultipartEncoder = None
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 log = logging.getLogger("gzsync")
 
@@ -223,6 +224,48 @@ def b64_to_bytes(checksum: str) -> bytes:
     return base64.b64decode(checksum)
 
 
+def album_owner(album: dict) -> str | None:
+    """Owner id across Immich versions: v1/v2 had ownerId, v3 has albumUsers[0]."""
+    if album.get("ownerId"):
+        return album["ownerId"]
+    if album.get("owner"):
+        return album["owner"].get("id")
+    users = album.get("albumUsers") or []
+    if users:
+        return (users[0].get("user") or {}).get("id")
+    return None
+
+
+def parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def source_date(asset: dict) -> str | None:
+    """The source's capture time as an ISO string with its original UTC offset.
+
+    Immich keeps the true instant (dateTimeOriginal, else fileCreatedAt) and the
+    wall-clock time where it was taken (localDateTime, stored as if UTC). Their
+    difference is the offset, which keeps the photo at the same local time.
+    """
+    exif = asset.get("exifInfo") or {}
+    instant = parse_ts(exif.get("dateTimeOriginal")) or parse_ts(asset.get("fileCreatedAt"))
+    local = parse_ts(asset.get("localDateTime"))
+    if instant is None:
+        return None
+    offset = timedelta(0)
+    if local is not None:
+        offset = local.replace(tzinfo=None) - instant.astimezone(timezone.utc).replace(tzinfo=None)
+        offset = timedelta(minutes=round(offset.total_seconds() / 60))
+        if abs(offset) > timedelta(hours=14):
+            offset = timedelta(0)
+    return instant.astimezone(timezone(offset)).isoformat(timespec="milliseconds")
+
+
 class Migrator:
     def __init__(self, args):
         self.args = args
@@ -268,7 +311,7 @@ class Migrator:
         if not hasattr(self, "_src_albums"):
             mine = self.src_me["id"]
             self._src_albums = [
-                x for x in self.src.json("GET", "/albums") if x.get("ownerId", mine) == mine
+                x for x in self.src.json("GET", "/albums") if album_owner(x) in (mine, None)
             ]
         return self._src_albums
 
@@ -423,6 +466,50 @@ class Migrator:
 
     # -- metadata ---------------------------------------------------------
 
+    def pmap(self, fn, items: list, label: str) -> list:
+        """Run fn over items in parallel with progress logging; failures are
+        recorded and skipped. Returns results in no particular order."""
+        out = []
+        total = len(items)
+        if not total:
+            return out
+        done = 0
+        last = time.monotonic()
+        with ThreadPoolExecutor(max_workers=max(self.args.jobs, 4)) as pool:
+            futures = {pool.submit(fn, it): it for it in items}
+            for f in as_completed(futures):
+                done += 1
+                try:
+                    out.append(f.result())
+                except Exception as e:
+                    self.stats.error(f"{label}: {futures[f]}: {e}")
+                if time.monotonic() - last > 15 or done == total:
+                    log.info("%s %d/%d", label, done, total)
+                    last = time.monotonic()
+        return out
+
+    def fix_dates(self):
+        """Give each copy the source's capture date where they disagree by more
+        than any time-zone difference could explain. Setting it through the API
+        marks the date as user-set, so Immich's metadata extraction keeps it."""
+
+        def check(pair):
+            sid, did = pair
+            src = self.assets[sid]
+            want = source_date(src)
+            src_local = parse_ts(src.get("localDateTime"))
+            if not want or not src_local:
+                return 0
+            dst_local = parse_ts(self.dst.asset(did).get("localDateTime"))
+            if dst_local and abs(dst_local - src_local) <= timedelta(hours=14):
+                return 0
+            self.dst.json("PUT", f"/assets/{did}", json={"dateTimeOriginal": want})
+            return 1
+
+        pairs = [(s, d) for s, d in self.idmap.items() if s in self.assets]
+        fixed = sum(self.pmap(check, pairs, "dates checked"))
+        log.info("dates: %d copies given the source date", fixed)
+
     def apply_asset_fields(self):
         """Description, rating, favorite. New uploads get the source values;
         existing copies only have gaps filled, never overwritten."""
@@ -465,12 +552,19 @@ class Migrator:
         )
 
     def apply_tags(self):
-        src_tags = self.src.json("GET", "/tags")
+        """Copy each asset's own tags. Read per asset rather than by searching
+        each tag, because a tag search also returns everything under that tag,
+        which for a deep hierarchy means re-reading the library per parent tag
+        (and would put parent tags on assets that only carry a child)."""
+
+        def tags_of(sid):
+            return sid, [t["value"] for t in (self.src.asset(sid).get("tags") or [])]
+
+        sids = [s for s in self.idmap if s in self.assets]
         plan: dict[str, list[str]] = {}
-        for t in src_tags:
-            ids = [self.idmap[x["id"]] for x in self.src.search(tag_id=t["id"]) if x["id"] in self.idmap]
-            if ids:
-                plan[t["value"]] = ids
+        for sid, values in self.pmap(tags_of, sids, "tags read"):
+            for v in values:
+                plan.setdefault(v, []).append(self.idmap[sid])
         if not plan:
             log.info("tags: nothing to apply")
             return
@@ -480,7 +574,7 @@ class Migrator:
             for t in self.dst.json("PUT", "/tags", json={"tags": part}):
                 dst_ids[t["value"]] = t["id"]
         links = 0
-        for value in values:
+        for n, value in enumerate(values, 1):
             tid = dst_ids.get(value)
             if not tid:
                 log.warning("tag %s was not created on the destination", value)
@@ -488,6 +582,8 @@ class Migrator:
             for part in chunks(plan[value]):
                 res = self.dst.json("PUT", f"/tags/{tid}/assets", json={"ids": part})
                 links += sum(1 for r in res if r.get("success"))
+            if n % 100 == 0:
+                log.info("tags linked %d/%d", n, len(values))
         log.info("tags: %d tags, %d new links", len(values), links)
 
     def apply_albums(self):
@@ -495,10 +591,12 @@ class Migrator:
         existing = {
             a["albumName"]: a
             for a in self.dst.json("GET", "/albums")
-            if a.get("ownerId", dst_me) == dst_me
+            if album_owner(a) in (dst_me, None)
         }
         added = created = 0
-        for alb in self.src_albums():
+        albums = self.src_albums()
+        log.info("albums: %d to check", len(albums))
+        for alb in albums:
             ids = [self.idmap[x["id"]] for x in self.src.search(album_id=alb["id"]) if x["id"] in self.idmap]
             if not ids:
                 continue
@@ -565,12 +663,18 @@ class Migrator:
 
         self.transfer_all(todo)
 
+        steps = []
         if not a.no_meta:
-            self.apply_asset_fields()
+            steps += [("asset fields", self.apply_asset_fields), ("dates", self.fix_dates)]
         if not a.no_tags:
-            self.apply_tags()
+            steps.append(("tags", self.apply_tags))
         if not a.no_albums:
-            self.apply_albums()
+            steps.append(("albums", self.apply_albums))
+        for name, step in steps:
+            try:
+                step()
+            except (ImmichError, requests.RequestException) as e:
+                self.stats.error(f"{name} step failed: {e}")
         if gz_src and gz_dst:
             try:
                 gz_errors = copy_gz(gz_src, gz_dst, self.idmap, False)
@@ -694,7 +798,7 @@ def main(argv=None) -> int:
     p.add_argument("--taken-after", help="only assets taken on/after this date, YYYY-MM-DD")
     p.add_argument("--no-tags", action="store_true")
     p.add_argument("--no-albums", action="store_true")
-    p.add_argument("--no-meta", action="store_true", help="skip description/rating/favorite")
+    p.add_argument("--no-meta", action="store_true", help="skip description, rating, favorite and capture date")
     p.add_argument("--no-gz", action="store_true", help="skip Gadzoinks data")
     p.add_argument("--tmp", help="temp folder for in-flight files (default: system temp)")
     p.add_argument("--dry-run", action="store_true", help="show what would happen, write nothing")
